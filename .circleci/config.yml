@@ -98,7 +98,67 @@ workflows:
           requires:
             - approve
           mvn-release-perform-command: |
+            # Defer a perform failure until after the diagnostic artifacts are saved.
+            set +e
             mvn --batch-mode validate release:perform -s .circleci/.maven.xml
+            release_status=$?
+            set -e
+            printf '%s\n' "$release_status" > target/release-perform-status
+            if [ "$release_status" -ne 0 ]; then
+              echo "release:perform failed; collecting the Central bundle before failing the job."
+            fi
           mvn-release-prepare-command: |
             mvn --batch-mode validate release:prepare -DscmCommentPrefix="[skip ci][maven-release-plugin] " -s .circleci/.maven.xml
           ssh-fingerprints: fb:05:d0:62:fb:17:56:d9:25:53:89:34:4b:b6:d3:e3
+          post-steps:
+            - run:
+                name: Collect Maven Central bundle diagnostics
+                when: always
+                command: |
+                  set +e
+                  set -u
+                  diagnostics_dir="target/central-publishing-diagnostics"
+                  mkdir -p "$diagnostics_dir"
+                  manifest="$diagnostics_dir/bundle-contents.txt"
+                  : > "$manifest"
+
+                  for bundle in \
+                    target/checkout/target/central-publishing/central-bundle.zip \
+                    target/checkout/target/central-staging/central-bundle.zip; do
+                    if [ -f "$bundle" ]; then
+                      echo "Found bundle: $bundle" | tee -a "$manifest"
+                      bundle_name="$(basename "$(dirname "$bundle")")-central-bundle.zip"
+                      cp "$bundle" "$diagnostics_dir/$bundle_name"
+                      unzip -Z1 "$bundle" | tee -a "$manifest"
+
+                      pom_entries="$(unzip -Z1 "$bundle" | grep -E '(^|/)[^/]+\.pom$' || true)"
+                      if [ -z "$pom_entries" ]; then
+                        echo "No .pom entries found in $bundle" | tee -a "$manifest"
+                      else
+                        printf '%s\n' "$pom_entries" | while IFS= read -r pom_entry; do
+                          [ -n "$pom_entry" ] || continue
+                          echo "POM coordinates from $pom_entry:" | tee -a "$manifest"
+                          unzip -p "$bundle" "$pom_entry" | sed -n '/<groupId>/p; /<artifactId>/p; /<version>/p' | head -n 3 | tee -a "$manifest"
+                        done
+                      fi
+                    else
+                      echo "Bundle not found: $bundle" | tee -a "$manifest"
+                    fi
+                  done
+            - store_artifacts:
+                path: target/central-publishing-diagnostics
+                destination: central-publishing-diagnostics
+            - run:
+                name: Report Maven release result
+                when: always
+                command: |
+                  if [ -f target/release-perform-status ]; then
+                    release_status="$(cat target/release-perform-status)"
+                    if [ "$release_status" -ne 0 ]; then
+                      echo "mvn release:perform failed with exit code $release_status. See the saved Central bundle diagnostics."
+                      exit "$release_status"
+                    fi
+                    exit 0
+                  fi
+                  echo "release:perform did not run or did not write its status file."
+                  exit 1
