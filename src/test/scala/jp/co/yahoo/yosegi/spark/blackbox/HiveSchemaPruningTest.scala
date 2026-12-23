@@ -21,7 +21,7 @@ import jp.co.yahoo.yosegi.spark.{YosegiFileFormat, YosegiSparkSessionExtensions}
 
 import java.io.File
 import java.nio.file.Files
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.JavaConverters._
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobEnd, SparkListenerTaskEnd}
@@ -35,7 +35,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.sql.hive.execution.InsertIntoHiveTable
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.yosegi.ConvertYosegiHiveTables
+import org.apache.spark.sql.yosegi.{ConvertYosegiHiveTables, SparkListenerBusTestHelper}
 import org.junit.jupiter.api._
 import org.junit.jupiter.api.Assertions._
 
@@ -104,33 +104,24 @@ class HiveSchemaPruningTest {
     df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
   private def capturePhysicalPlans(block: => Unit): String = {
     val plans = new ConcurrentLinkedQueue[String]()
-    val lock = new Object()
-    var started = 0
-    var ended = 0
+    val inFlight = ConcurrentHashMap.newKeySet[Long]()
     val listener = new SparkListener {
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
         case start: SparkListenerSQLExecutionStart =>
+          inFlight.add(start.executionId)
           plans.add(start.physicalPlanDescription)
-          lock.synchronized { started += 1 }
-        case _: SparkListenerSQLExecutionEnd =>
-          lock.synchronized {
-            ended += 1
-            if (ended >= started) lock.notifyAll()
-          }
+        case end: SparkListenerSQLExecutionEnd =>
+          inFlight.remove(end.executionId)
         case _ =>
       }
     }
+    SparkListenerBusTestHelper.waitUntilEmpty(spark)
     spark.sparkContext.addSparkListener(listener)
     try {
       block
-      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-      lock.synchronized {
-        while (ended == 0 || ended < started) {
-          val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-          assertTrue(remainingMs > 0, s"Timed out waiting for SQL execution events (started=$started, ended=$ended)")
-          lock.wait(math.min(remainingMs, 100L))
-        }
-      }
+      SparkListenerBusTestHelper.waitUntilEmpty(spark)
+      assertTrue(inFlight.isEmpty, s"Unfinished SQL executions: $inFlight")
+      assertFalse(plans.isEmpty, "No SQL execution plans captured")
       plans.asScala.mkString("\n")
     } finally spark.sparkContext.removeSparkListener(listener)
   }
@@ -344,18 +335,22 @@ class HiveSchemaPruningTest {
       }
       assertTrue(prunedPlan.contains("Scan yosegi"), prunedPlan)
       assertTrue(prunedPlan.contains("ReadSchema: struct<req:struct<id:bigint>>"), prunedPlan)
-      assertTrue(prunedPlan.contains("PartitionFilters: ["), prunedPlan)
+      val partitionFiltersLine = prunedPlan.linesIterator.find(_.contains("PartitionFilters:")).getOrElse("")
+      assertTrue(partitionFiltersLine.contains("PartitionFilters: ["), prunedPlan)
+      assertFalse(partitionFiltersLine.contains("PartitionFilters: []"), prunedPlan)
+      assertTrue(partitionFiltersLine.contains("2026-11-01"), prunedPlan)
       assertFalse(prunedPlan.contains("Scan hive"), prunedPlan)
 
       val expected = spark.read.parquet(baselinePath).orderBy("id").collect().toSeq
       val actual = spark.read.parquet(prunedPath).orderBy("id").collect().toSeq
+      assertTrue(actual.nonEmpty)
       assertEquals(expected, actual)
     } finally spark.conf.set("spark.sql.yosegi.enabled", "true")
   }
   @Test def insertIntoAndCtasConvertAndPruneHiveRead(): Unit = {
     spark.sql("CREATE TABLE insert_parquet_target (id BIGINT) USING parquet")
-    val expected = query("SELECT req.id AS id FROM events ORDER BY id", false).collect().toSeq
     try {
+      val expected = query("SELECT req.id AS id FROM events ORDER BY id", false).collect().toSeq
       val insertPlan = capturePhysicalPlans {
         query("INSERT OVERWRITE TABLE insert_parquet_target SELECT req.id FROM events", true)
       }
@@ -364,14 +359,16 @@ class HiveSchemaPruningTest {
       assertFalse(insertPlan.contains("Scan hive"), insertPlan)
       assertEquals(expected, spark.sql("SELECT id FROM insert_parquet_target ORDER BY id").collect().toSeq)
 
+      val cteExpected = query("WITH chosen AS (SELECT req.id AS id FROM events) " +
+        "SELECT id FROM chosen UNION ALL SELECT id FROM chosen ORDER BY id", false).collect().toSeq
       val cteInsertPlan = capturePhysicalPlans {
         query("WITH chosen AS (SELECT req.id AS id FROM events) " +
-          "INSERT OVERWRITE TABLE insert_parquet_target SELECT id FROM chosen", true)
+          "INSERT OVERWRITE TABLE insert_parquet_target SELECT id FROM chosen UNION ALL SELECT id FROM chosen", true)
       }
       assertTrue(cteInsertPlan.contains("Scan yosegi"), cteInsertPlan)
       assertTrue(cteInsertPlan.contains("ReadSchema: struct<req:struct<id:bigint>>"), cteInsertPlan)
       assertFalse(cteInsertPlan.contains("Scan hive"), cteInsertPlan)
-      assertEquals(expected, spark.sql("SELECT id FROM insert_parquet_target ORDER BY id").collect().toSeq)
+      assertEquals(cteExpected, spark.sql("SELECT id FROM insert_parquet_target ORDER BY id").collect().toSeq)
 
       val ctasPlan = capturePhysicalPlans {
         query("CREATE TABLE ctas_parquet_target USING parquet AS SELECT req.id AS id FROM events", true)
@@ -387,11 +384,12 @@ class HiveSchemaPruningTest {
     val analyzed = spark.sessionState.analyzer.execute(
       spark.sessionState.sqlParser.parsePlan("SELECT req.id AS id FROM events"))
     val target = HiveSchemaPruningTest.DummyNamedRelation("v2_target", analyzed.output)
-    val append = AppendData.byPosition(target, analyzed, Map.empty)
+    val append = AppendData.byPosition(target, analyzed, Map.empty).storeAnalyzedQuery()
     val optimized = spark.sessionState.optimizer.execute(append)
     assertTrue(optimized.isInstanceOf[AppendData], optimized.treeString)
     val result = optimized.asInstanceOf[AppendData]
     assertSame(target, result.table)
+    assertEquals(Some(analyzed), result.analyzedQuery)
     assertFalse(result.query.exists(_.isInstanceOf[HiveTableRelation]), optimized.treeString)
     val relations = result.query.collect {
       case LogicalRelation(fs: HadoopFsRelation, _, _, _) if fs.fileFormat.isInstanceOf[YosegiFileFormat] => fs
