@@ -25,7 +25,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTablePartition, CatalogTableType, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions.SchemaPruning.{identifyRootFields, pruneSchema}
 import org.apache.spark.sql.catalyst.planning.ScanOperation
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, V2WriteCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateTableAsSelect, LogicalPlan, ReplaceTableAsSelect, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.command.DataWritingCommand
 import org.apache.spark.sql.execution.datasources._
@@ -43,6 +43,8 @@ class ConvertYosegiHiveTables( spark:SparkSession ) extends Rule[LogicalPlan]{
       // Rewrite only the source query of write commands; never touch write targets or other commands.
       case cmd:DataWritingCommand => cmd.mapChildren( convertQuery )
       case cmd:V2WriteCommand => cmd.mapChildren( convertQuery )
+      case cmd:CreateTableAsSelect => cmd.copy( query = convertQuery( cmd.query ) )
+      case cmd:ReplaceTableAsSelect => cmd.copy( query = convertQuery( cmd.query ) )
       case _:Command => plan
       case _ => convertQuery( plan )
     }
