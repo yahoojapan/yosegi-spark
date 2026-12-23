@@ -25,8 +25,9 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTablePartition, CatalogTableType, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions.SchemaPruning.{identifyRootFields, pruneSchema}
 import org.apache.spark.sql.catalyst.planning.ScanOperation
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateTableAsSelect, LogicalPlan, ReplaceTableAsSelect, V2WriteCommand}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.command.DataWritingCommand
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.hive.execution.PruneHiveTablePartitions
 import org.apache.spark.sql.types._
@@ -37,8 +38,19 @@ class ConvertYosegiHiveTables( spark:SparkSession ) extends Rule[LogicalPlan]{
   private val inputFormat = "jp.co.yahoo.yosegi.hive.io.YosegiHiveLineInputFormat"
 
   override def apply( plan:LogicalPlan ):LogicalPlan = {
-    // In particular, never rewrite an INSERT/DDL target into a writable file relation.
-    if( !YosegiSQLConf.enabled( spark ) || plan.isInstanceOf[Command] || hasGlobalTransforms ) return plan
+    if( !YosegiSQLConf.enabled( spark ) || hasGlobalTransforms ) return plan
+    plan match {
+      // Rewrite only the source query of write commands; never touch write targets or other commands.
+      case cmd:DataWritingCommand => cmd.mapChildren( convertQuery )
+      case cmd:V2WriteCommand => cmd.mapChildren( convertQuery )
+      case cmd:CreateTableAsSelect => cmd.copy( query = convertQuery( cmd.query ) )
+      case cmd:ReplaceTableAsSelect => cmd.copy( query = convertQuery( cmd.query ) )
+      case _:Command => plan
+      case _ => convertQuery( plan )
+    }
+  }
+
+  private def convertQuery( plan:LogicalPlan ):LogicalPlan = {
     // Pre-CBO runs before Spark's ordinary early scan batch. Invoke its Hive rule
     // here so eligibility checks only fetch metadata for statically selected partitions.
     new PruneHiveTablePartitions( spark ).apply( plan ).transformDown {
